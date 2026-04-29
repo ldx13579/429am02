@@ -17,7 +17,9 @@ class GaussianProcessRegressor:
     """
     
     def __init__(self, kernel: Kernel, noise_level: float = 1e-6,
-                 random_state: int = 42):
+                 random_state: int = 42,
+                 extrapolation_warning: bool = True,
+                 extrapolation_threshold_factor: float = 2.0):
         """
         初始化高斯过程回归模型
         
@@ -25,10 +27,14 @@ class GaussianProcessRegressor:
             kernel: 核函数实例
             noise_level: 观测噪声水平（正则化参数）
             random_state: 随机种子
+            extrapolation_warning: 是否启用外推检测警告
+            extrapolation_threshold_factor: 外推阈值因子（相对于训练集内部最大距离的倍数）
         """
         self.kernel = kernel
         self.noise_level = noise_level
         self.random_state = random_state
+        self.extrapolation_warning = extrapolation_warning
+        self.extrapolation_threshold_factor = extrapolation_threshold_factor
         np.random.seed(random_state)
         
         self.X_train: Optional[np.ndarray] = None
@@ -39,6 +45,9 @@ class GaussianProcessRegressor:
         self.is_trained = False
         
         self.optimization_history: List[Dict[str, Any]] = []
+        
+        self._train_max_internal_distance: Optional[float] = None
+        self._extrapolation_threshold: Optional[float] = None
     
     def fit(self, X: np.ndarray, y: np.ndarray, 
             optimize: bool = True,
@@ -64,7 +73,90 @@ class GaussianProcessRegressor:
         self._compute_posterior()
         self.is_trained = True
         
+        self._compute_train_distance_stats()
+        
         return self
+    
+    def _compute_train_distance_stats(self) -> None:
+        """
+        计算训练集内部的距离统计，用于外推检测
+        """
+        from scipy.spatial.distance import pdist
+        
+        if self.X_train is None or self.X_train.shape[0] < 2:
+            return
+        
+        pairwise_distances = pdist(self.X_train, 'euclidean')
+        
+        if len(pairwise_distances) > 0:
+            self._train_max_internal_distance = np.max(pairwise_distances)
+            self._extrapolation_threshold = (
+                self._train_max_internal_distance * self.extrapolation_threshold_factor
+            )
+    
+    def _check_extrapolation(self, X_test: np.ndarray) -> Dict[str, Any]:
+        """
+        检测测试点是否在外推区域
+        
+        参数:
+            X_test: 测试特征矩阵
+        
+        返回:
+            包含外推检测结果的字典
+        """
+        from scipy.spatial.distance import cdist
+        
+        result = {
+            'is_extrapolation': False,
+            'extrapolation_indices': [],
+            'max_distance': 0.0,
+            'threshold': self._extrapolation_threshold,
+            'train_max_distance': self._train_max_internal_distance
+        }
+        
+        if not self.extrapolation_warning:
+            return result
+        
+        if self._extrapolation_threshold is None:
+            return result
+        
+        if self.X_train is None:
+            return result
+        
+        distances_to_train = np.min(cdist(X_test, self.X_train, 'euclidean'), axis=1)
+        
+        extrapolation_mask = distances_to_train > self._extrapolation_threshold
+        extrapolation_indices = np.where(extrapolation_mask)[0]
+        
+        if len(extrapolation_indices) > 0:
+            result['is_extrapolation'] = True
+            result['extrapolation_indices'] = extrapolation_indices.tolist()
+            result['max_distance'] = np.max(distances_to_train[extrapolation_indices])
+        
+        return result
+    
+    def _warn_extrapolation(self, X_test: np.ndarray) -> None:
+        """
+        如果检测到外推，打印警告信息
+        """
+        if not self.extrapolation_warning:
+            return
+        
+        result = self._check_extrapolation(X_test)
+        
+        if result['is_extrapolation']:
+            n_extra = len(result['extrapolation_indices'])
+            max_dist = result['max_distance']
+            threshold = result['threshold']
+            
+            print(f"[警告] 检测到 {n_extra} 个测试点位于外推区域！")
+            print(f"  最大距离到训练集: {max_dist:.4f}")
+            print(f"  外推阈值: {threshold:.4f}")
+            print(f"  训练集内部最大距离: {result['train_max_distance']:.4f}")
+            if n_extra <= 10:
+                print(f"  外推点索引: {result['extrapolation_indices']}")
+            else:
+                print(f"  外推点数量超过10个，不逐一列出")
     
     def _compute_posterior(self) -> None:
         """
@@ -177,7 +269,8 @@ class GaussianProcessRegressor:
             
             return -grads
         except np.linalg.LinAlgError:
-            return np.zeros(len(params))
+            large_positive = 1e10
+            return np.full(len(params), large_positive)
     
     def predict(self, X_test: np.ndarray, 
                 return_std: bool = True,
@@ -197,6 +290,8 @@ class GaussianProcessRegressor:
         """
         if not self.is_trained:
             raise ValueError("模型尚未训练，请先调用 fit()")
+        
+        self._warn_extrapolation(X_test)
         
         K_s = self.kernel(self.X_train, X_test)
         K_ss = self.kernel(X_test, X_test)
@@ -243,6 +338,92 @@ class GaussianProcessRegressor:
         y_upper = y_mean + z_score * y_std
         
         return y_mean, y_lower, y_upper
+    
+    def predict_mean(self, X_test: np.ndarray) -> np.ndarray:
+        """
+        仅预测新数据点的均值
+        
+        参数:
+            X_test: 测试特征矩阵 (n_samples, n_features)
+        
+        返回:
+            y_mean: 预测均值
+        """
+        if not self.is_trained:
+            raise ValueError("模型尚未训练，请先调用 fit()")
+        
+        self._warn_extrapolation(X_test)
+        
+        K_s = self.kernel(self.X_train, X_test)
+        y_mean = K_s.T @ self.alpha
+        
+        return y_mean
+    
+    def predict_mean_std(self, X_test: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        预测新数据点的均值和标准差
+        
+        参数:
+            X_test: 测试特征矩阵 (n_samples, n_features)
+        
+        返回:
+            y_mean: 预测均值
+            y_std: 预测标准差
+        """
+        if not self.is_trained:
+            raise ValueError("模型尚未训练，请先调用 fit()")
+        
+        self._warn_extrapolation(X_test)
+        
+        K_s = self.kernel(self.X_train, X_test)
+        K_ss = self.kernel(X_test, X_test)
+        
+        y_mean = K_s.T @ self.alpha
+        
+        v = solve_triangular(self.L, K_s, lower=True)
+        y_var = np.diag(K_ss) - np.sum(v ** 2, axis=0)
+        y_var = np.maximum(y_var, 0)
+        y_std = np.sqrt(y_var)
+        
+        return y_mean, y_std
+    
+    def predict_mean_cov(self, X_test: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        预测新数据点的均值和协方差矩阵
+        
+        参数:
+            X_test: 测试特征矩阵 (n_samples, n_features)
+        
+        返回:
+            y_mean: 预测均值
+            y_cov: 预测协方差矩阵
+        """
+        if not self.is_trained:
+            raise ValueError("模型尚未训练，请先调用 fit()")
+        
+        self._warn_extrapolation(X_test)
+        
+        K_s = self.kernel(self.X_train, X_test)
+        K_ss = self.kernel(X_test, X_test)
+        
+        y_mean = K_s.T @ self.alpha
+        
+        v = solve_triangular(self.L, K_s, lower=True)
+        y_cov = K_ss - v.T @ v
+        
+        return y_mean, y_cov
+    
+    def get_extrapolation_info(self, X_test: np.ndarray) -> Dict[str, Any]:
+        """
+        获取测试点的外推信息（不发出警告，仅返回信息）
+        
+        参数:
+            X_test: 测试特征矩阵
+        
+        返回:
+            包含外推信息的字典
+        """
+        return self._check_extrapolation(X_test)
     
     def get_feature_importance(self) -> Optional[np.ndarray]:
         """
