@@ -227,6 +227,16 @@ class SpectralMixtureKernel(Kernel):
         """
         计算核函数对超参数的梯度
         
+        谱混合核梯度的解析推导：
+        k(τ) = Σ w_q * exp(-2π² τ^T Σ_q τ) * cos(2π τ^T μ_q)
+        
+        其中 τ = X1 - X2, Σ_q 是对角矩阵（对角元素为 1/scale_q[d]^2）
+        
+        对各参数的导数：
+        - dk/d(w_q) = exp_term * cos_term
+        - dk/d(μ_q[d]) = w_q * exp_term * (-2π * sin_term) * τ_d
+        - dk/d(scale_q[d]) = w_q * exp_term * cos_term * (4π² * τ_d² / scale_q[d]^3)
+        
         返回:
             gradients: 形状为 (n1, n2, n_params) 的梯度数组
         """
@@ -241,6 +251,9 @@ class SpectralMixtureKernel(Kernel):
         gradients = np.zeros((n1, n2, n_params))
         
         param_idx = 0
+        eps = 1e-10
+        
+        is_symmetric = (X1 is X2) or np.array_equal(X1, X2)
         
         for q in range(Q):
             weight = self._weights[q]
@@ -252,6 +265,12 @@ class SpectralMixtureKernel(Kernel):
                 X1_scaled = X1 / scale
                 X2_scaled = X2 / scale
                 dist_sq = cdist(X1_scaled, X2_scaled, 'sqeuclidean')
+                
+                dist_sq = np.where(dist_sq < eps, eps, dist_sq)
+                
+                if is_symmetric:
+                    np.fill_diagonal(dist_sq, eps)
+                
                 exp_term = np.exp(-2 * np.pi ** 2 * dist_sq)
                 
                 X1_mean = X1 @ mean
@@ -261,24 +280,39 @@ class SpectralMixtureKernel(Kernel):
                 sin_term = np.sin(2 * np.pi * diff_mean)
                 
                 dK_dw = exp_term * cos_term
+                if is_symmetric:
+                    dK_dw_diag = 1.0
+                    np.fill_diagonal(dK_dw, dK_dw_diag)
                 gradients[:, :, param_idx] = dK_dw
                 param_idx += 1
                 
                 for d in range(D):
                     X1_d = X1[:, d:d+1]
                     X2_d = X2[:, d:d+1]
-                    dist_sq_d = cdist(X1_d / scale[d], X2_d / scale[d], 'sqeuclidean')
+                    tau_d = X1_d - X2_d.T
                     
-                    dK_dmean_d = weight * exp_term * (-2 * np.pi * sin_term) * (X1_d - X2_d.T)
+                    tau_sq_d = tau_d ** 2
+                    
+                    dK_dmean_d = weight * exp_term * (-2 * np.pi * sin_term) * tau_d
+                    
+                    if is_symmetric:
+                        np.fill_diagonal(dK_dmean_d, 0.0)
+                    
                     gradients[:, :, param_idx] = dK_dmean_d
                     param_idx += 1
                 
                 for d in range(D):
                     X1_d = X1[:, d:d+1]
                     X2_d = X2[:, d:d+1]
-                    dist_sq_d = cdist(X1_d / scale[d], X2_d / scale[d], 'sqeuclidean')
+                    tau_d = X1_d - X2_d.T
                     
-                    dK_dscale_d = weight * exp_term * cos_term * (4 * np.pi ** 2 * dist_sq_d / scale[d])
+                    tau_sq_d = tau_d ** 2
+                    
+                    dK_dscale_d = weight * exp_term * cos_term * (4 * np.pi ** 2 * tau_sq_d / (scale[d] ** 3))
+                    
+                    if is_symmetric:
+                        np.fill_diagonal(dK_dscale_d, 0.0)
+                    
                     gradients[:, :, param_idx] = dK_dscale_d
                     param_idx += 1
             else:
@@ -286,6 +320,12 @@ class SpectralMixtureKernel(Kernel):
                 scale = self._scales[q]
                 
                 dist = cdist(X1, X2, 'euclidean')
+                
+                dist = np.where(dist < eps, eps, dist)
+                
+                if is_symmetric:
+                    np.fill_diagonal(dist, eps)
+                
                 dist_sq = dist ** 2
                 
                 exp_term = np.exp(-2 * np.pi ** 2 * dist_sq / (scale ** 2))
@@ -293,15 +333,27 @@ class SpectralMixtureKernel(Kernel):
                 sin_term = np.sin(2 * np.pi * mean * dist)
                 
                 dK_dw = exp_term * cos_term
+                if is_symmetric:
+                    dK_dw_diag = 1.0
+                    np.fill_diagonal(dK_dw, dK_dw_diag)
                 gradients[:, :, param_idx] = dK_dw
                 param_idx += 1
                 
                 dK_dmean = weight * exp_term * (-2 * np.pi * dist * sin_term)
-                dK_dmean = np.where(dist > 1e-10, dK_dmean, 0)
+                
+                if is_symmetric:
+                    np.fill_diagonal(dK_dmean, 0.0)
+                else:
+                    dK_dmean = np.where(dist > 1e-10, dK_dmean, 0)
+                
                 gradients[:, :, param_idx] = dK_dmean
                 param_idx += 1
                 
                 dK_dscale = weight * exp_term * cos_term * (4 * np.pi ** 2 * dist_sq / (scale ** 3))
+                
+                if is_symmetric:
+                    np.fill_diagonal(dK_dscale, 0.0)
+                
                 gradients[:, :, param_idx] = dK_dscale
                 param_idx += 1
         

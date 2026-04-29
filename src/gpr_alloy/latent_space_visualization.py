@@ -6,6 +6,7 @@ from sklearn.manifold import TSNE
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score, calinski_harabasz_score
 from scipy.spatial.distance import cdist
+import time
 
 
 class LatentSpaceVisualizer:
@@ -16,6 +17,10 @@ class LatentSpaceVisualizer:
     1. 降维可视化（PCA、t-SNE）
     2. 聚类分析
     3. 合金聚类结构展示
+    
+    新增功能：
+    - 每次降维结果单独存储在字典中，便于多视图对比
+    - 聚类数校验确保不超过样本数减一
     """
     
     def __init__(self,
@@ -29,23 +34,24 @@ class LatentSpaceVisualizer:
         self.random_state = random_state
         np.random.seed(random_state)
         
-        self.pca_model: Optional[PCA] = None
-        self.tsne_model: Optional[TSNE] = None
+        self.reductions: Dict[str, Dict[str, Any]] = {}
         
         self.latent_features: Optional[np.ndarray] = None
         self.labels: Optional[np.ndarray] = None
-        self.additional_info: Dict[str, Any] = {}
+        self.cluster_results: Dict[str, Dict[str, Any]] = {}
     
     def fit_transform_pca(self,
                            latent_features: np.ndarray,
                            n_components: int = 2,
+                           name: Optional[str] = None,
                            **kwargs) -> np.ndarray:
         """
-        使用PCA降维
+        使用PCA降维，结果存储在字典中便于多视图对比
         
         参数:
             latent_features: 隐空间特征 (n_samples, latent_dim)
             n_components: 降维后的维度
+            name: 存储名称，默认为 'pca'
             **kwargs: 其他传递给PCA的参数
         
         返回:
@@ -53,11 +59,25 @@ class LatentSpaceVisualizer:
         """
         self.latent_features = latent_features
         
-        self.pca_model = PCA(n_components=n_components, random_state=self.random_state, **kwargs)
-        reduced = self.pca_model.fit_transform(latent_features)
+        if name is None:
+            name = 'pca'
+            counter = 1
+            while name in self.reductions:
+                name = f'pca_{counter}'
+                counter += 1
         
-        self.additional_info['pca_explained_variance'] = self.pca_model.explained_variance_ratio_
-        self.additional_info['pca_total_variance'] = np.sum(self.pca_model.explained_variance_ratio_)
+        pca_model = PCA(n_components=n_components, random_state=self.random_state, **kwargs)
+        reduced = pca_model.fit_transform(latent_features)
+        
+        self.reductions[name] = {
+            'method': 'pca',
+            'reduced_features': reduced,
+            'model': pca_model,
+            'n_components': n_components,
+            'explained_variance_ratio': pca_model.explained_variance_ratio_,
+            'total_variance': np.sum(pca_model.explained_variance_ratio_),
+            'timestamp': time.time()
+        }
         
         return reduced
     
@@ -65,14 +85,16 @@ class LatentSpaceVisualizer:
                             latent_features: np.ndarray,
                             n_components: int = 2,
                             perplexity: float = 30.0,
+                            name: Optional[str] = None,
                             **kwargs) -> np.ndarray:
         """
-        使用t-SNE降维
+        使用t-SNE降维，结果存储在字典中便于多视图对比
         
         参数:
             latent_features: 隐空间特征
             n_components: 降维后的维度
             perplexity: t-SNE困惑度
+            name: 存储名称，默认为 'tsne'
             **kwargs: 其他传递给TSNE的参数
         
         返回:
@@ -80,38 +102,87 @@ class LatentSpaceVisualizer:
         """
         self.latent_features = latent_features
         
+        if name is None:
+            name = 'tsne'
+            counter = 1
+            while name in self.reductions:
+                name = f'tsne_{counter}'
+                counter += 1
+        
         if 'perplexity' not in kwargs:
             kwargs['perplexity'] = min(perplexity, latent_features.shape[0] - 1)
         
-        self.tsne_model = TSNE(
+        tsne_model = TSNE(
             n_components=n_components,
             random_state=self.random_state,
             **kwargs
         )
         
-        reduced = self.tsne_model.fit_transform(latent_features)
+        reduced = tsne_model.fit_transform(latent_features)
+        
+        self.reductions[name] = {
+            'method': 'tsne',
+            'reduced_features': reduced,
+            'model': tsne_model,
+            'n_components': n_components,
+            'perplexity': kwargs.get('perplexity', perplexity),
+            'timestamp': time.time()
+        }
         
         return reduced
+    
+    def get_reduction(self, name: str) -> Optional[Dict[str, Any]]:
+        """
+        获取指定名称的降维结果
+        
+        参数:
+            name: 降维结果的名称
+        
+        返回:
+            降维结果字典，如果不存在则返回None
+        """
+        return self.reductions.get(name)
+    
+    def list_reductions(self) -> List[str]:
+        """
+        列出所有已存储的降维结果名称
+        
+        返回:
+            降维结果名称列表
+        """
+        return list(self.reductions.keys())
     
     def cluster_latent_space(self,
                               latent_features: np.ndarray,
                               n_clusters: Optional[int] = None,
                               max_clusters: int = 10,
-                              method: str = 'kmeans') -> Tuple[np.ndarray, Dict[str, Any]]:
+                              method: str = 'kmeans',
+                              name: Optional[str] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
-        对隐空间进行聚类
+        对隐空间进行聚类，结果存储在字典中便于多视图对比
         
         参数:
             latent_features: 隐空间特征
             n_clusters: 聚类数量（如果为None则自动选择）
             max_clusters: 自动选择时的最大聚类数
             method: 聚类方法 ('kmeans')
+            name: 存储名称，默认为 'cluster'
         
         返回:
             聚类标签和聚类信息
         """
+        n_samples = latent_features.shape[0]
+        
         if n_clusters is None:
             n_clusters = self._find_optimal_clusters(latent_features, max_clusters)
+        else:
+            max_allowed = min(n_samples - 1, max_clusters)
+            if n_clusters >= n_samples:
+                raise ValueError(f"聚类数 n_clusters={n_clusters} 必须小于样本数 n_samples={n_samples}")
+            if n_clusters > max_clusters:
+                raise ValueError(f"聚类数 n_clusters={n_clusters} 必须小于等于 max_clusters={max_clusters}")
+            if n_clusters < 2:
+                raise ValueError(f"聚类数 n_clusters={n_clusters} 必须至少为2")
         
         if method == 'kmeans':
             kmeans = KMeans(n_clusters=n_clusters, random_state=self.random_state, n_init=10)
@@ -128,33 +199,81 @@ class LatentSpaceVisualizer:
                 'silhouette_score': silhouette,
                 'calinski_harabasz_score': calinski,
                 'cluster_centers': cluster_centers,
-                'cluster_sizes': [np.sum(labels == i) for i in range(n_clusters)]
+                'cluster_sizes': [np.sum(labels == i) for i in range(n_clusters)],
+                'labels': labels,
+                'timestamp': time.time()
             }
         else:
             raise ValueError(f"未知的聚类方法: {method}")
         
         self.labels = labels
         
+        if name is None:
+            name = 'cluster'
+            counter = 1
+            while name in self.cluster_results:
+                name = f'cluster_{counter}'
+                counter += 1
+        
+        self.cluster_results[name] = cluster_info
+        
         return labels, cluster_info
+    
+    def get_cluster_result(self, name: str) -> Optional[Dict[str, Any]]:
+        """
+        获取指定名称的聚类结果
+        
+        参数:
+            name: 聚类结果的名称
+        
+        返回:
+            聚类结果字典，如果不存在则返回None
+        """
+        return self.cluster_results.get(name)
+    
+    def list_cluster_results(self) -> List[str]:
+        """
+        列出所有已存储的聚类结果名称
+        
+        返回:
+            聚类结果名称列表
+        """
+        return list(self.cluster_results.keys())
     
     def _find_optimal_clusters(self,
                                 latent_features: np.ndarray,
                                 max_clusters: int) -> int:
         """
         使用肘部法则和轮廓系数寻找最优聚类数
+        
+        校验：
+        - 最大聚类数不超过样本数减一
+        - 在循环前校验范围
         """
         from sklearn.metrics import silhouette_score
         
         n_samples = latent_features.shape[0]
+        
         max_clusters = min(max_clusters, n_samples - 1)
+        
+        if n_samples <= 2:
+            return 2
         
         if max_clusters < 2:
             return 2
         
+        min_clusters = 2
+        max_clusters = max(min_clusters, max_clusters)
+        
+        max_clusters = min(max_clusters, n_samples - 1)
+        
+        if max_clusters < min_clusters:
+            return min_clusters
+        
         silhouette_scores = []
         inertias = []
         
-        for k in range(2, max_clusters + 1):
+        for k in range(min_clusters, max_clusters + 1):
             kmeans = KMeans(n_clusters=k, random_state=self.random_state, n_init=10)
             labels = kmeans.fit_predict(latent_features)
             inertias.append(kmeans.inertia_)
@@ -164,16 +283,19 @@ class LatentSpaceVisualizer:
             else:
                 silhouette_scores.append(-1)
         
-        best_k_silhouette = np.argmax(silhouette_scores) + 2
+        if not silhouette_scores or all(s == -1 for s in silhouette_scores):
+            return min_clusters
+        
+        best_k_silhouette = np.argmax(silhouette_scores) + min_clusters
         
         inertias = np.array(inertias)
         if len(inertias) >= 2:
             diffs = inertias[:-1] - inertias[1:]
             diffs = np.where(diffs == 0, 1e-10, diffs)
             ratios = diffs[1:] / diffs[:-1]
-            best_k_elbow = np.argmax(ratios) + 3 if len(ratios) > 0 else 2
+            best_k_elbow = np.argmax(ratios) + min_clusters + 1 if len(ratios) > 0 else min_clusters
         else:
-            best_k_elbow = 2
+            best_k_elbow = min_clusters
         
         if len(silhouette_scores) > 0 and max(silhouette_scores) > 0.3:
             return best_k_silhouette
